@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+store.db
+store.db-shm
+store.db-wal
+*.log
+.playwright-mcp/

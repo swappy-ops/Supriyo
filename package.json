@@ -1,0 +1,17 @@
+{
+  "name": "saree-store",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js",
+    "admin:hash": "node scripts/hash-admin-password.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "better-sqlite3": "^11.5.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0"
+  }
+}

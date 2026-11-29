@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><title>Store admin</title>
+<style>
+  :root{--ink:#29231f;--muted:#766b62;--bg:#f7f3ed;--card:#fffdfa;--line:#e8ddd1;--accent:#862d46;--green:#167846;--red:#a51e2b}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}header{padding:13px 16px;background:#29231f;color:white;display:flex;justify-content:space-between;align-items:center;gap:10px}header a{color:white}header button{background:transparent;color:white;border:1px solid #ffffff55;border-radius:7px;padding:7px 11px;cursor:pointer}
+  main{max-width:980px;margin:0 auto;padding:18px 14px 50px}.muted{color:var(--muted);font-size:12px;line-height:1.5}.tabs{display:flex;gap:7px;margin:4px 0 14px;flex-wrap:wrap}.tabs button,.action{border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);padding:8px 12px;cursor:pointer}.tabs button.on{background:var(--ink);color:#fff;border-color:var(--ink)}.o,.login{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:14px;margin:12px 0}.top{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}.status{font-size:11px;font-weight:750;padding:4px 9px;border-radius:999px;background:#eee6dc}.status.dispute_open{background:#f8dddd;color:#8d1515}.status.processing,.status.paid{background:#e0f0e3;color:#17643a}.status.shipped,.status.buyer_confirmation_pending{background:#e3ebf7;color:#244c80}.status.refund_pending{background:#fff0d3;color:#80560a}.actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:12px}.actions button,.actions a{background:var(--accent);color:white;border:0;border-radius:8px;padding:8px 10px;font-size:12px;font-weight:650;cursor:pointer;text-decoration:none}.actions .alt{background:#fff;color:var(--ink);border:1px solid var(--line)}.actions input{padding:8px;border:1px solid var(--line);border-radius:7px;min-width:170px}.details{margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}.details summary{font-size:12px;cursor:pointer}.history{margin-top:8px;font-size:11px}.login{max-width:400px;margin:50px auto;padding:22px}.login h1{font:500 26px Georgia,serif;margin:0 0 6px}input{padding:10px;border:1px solid #d8cbbf;border-radius:8px;font:inherit}.login input{width:100%;margin-top:12px}.login button,.form button{background:var(--accent);color:white;border:0;border-radius:8px;padding:10px 12px;cursor:pointer}.login button{width:100%;margin-top:12px}.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}.form input{width:100%}.form button{grid-column:1/-1}.error{color:var(--red);font-size:13px;margin-top:9px}.notice{background:#fff3d8;border-radius:9px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.5}
+</style></head>
+<body><header><b>Store operations</b><div><a href="/">View storefront</a> <button id="logout" style="display:none">Log out</button></div></header>
+<main>
+  <section class="login" id="login" style="display:none"><h1>Admin sign in</h1><p class="muted">Use the password configured by the store owner.</p><form id="loginForm"><input id="password" type="password" autocomplete="current-password" placeholder="Admin password" required><button type="submit">Sign in</button><div class="error" id="loginError"></div></form></section>
+  <section id="dashboard" style="display:none"><div class="notice"><b>Funds and protection:</b> Cashfree handles collection/refunds according to your account. This dashboard records internal delivery and dispute states; “settlement eligible” is not a transfer or escrow release.</div>
+    <div class="tabs"><button class="on" data-tab="orders">Orders</button><button data-tab="products">Products & stock</button></div>
+    <div id="orders"></div><div id="products" style="display:none"></div><div class="error" id="globalError"></div>
+  </section>
+</main>
+<script>
+const esc=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const inr=(n)=>'₹'+Number(n).toLocaleString('en-IN');
+const api=async(url,method='GET',body)=>{const headers={'Content-Type':'application/json'};if(method!=='GET')headers['X-Requested-With']='XMLHttpRequest';const response=await fetch(url,{method,headers,body:body?JSON.stringify(body):undefined,credentials:'same-origin'});const data=await response.json().catch(()=>({}));if(!response.ok){if(response.status===401)showLogin();throw new Error(data.error||'Request failed.');}return data;};
+function showLogin(){document.querySelector('#login').style.display='block';document.querySelector('#dashboard').style.display='none';document.querySelector('#logout').style.display='none';}
+function showDashboard(){document.querySelector('#login').style.display='none';document.querySelector('#dashboard').style.display='block';document.querySelector('#logout').style.display='inline-block';}
+async function init(){try{await api('/api/admin/session');showDashboard();await loadOrders();}catch{showLogin();}}
+document.querySelector('#loginForm').onsubmit=async(event)=>{event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;document.querySelector('#loginError').textContent='';try{await api('/api/admin/login','POST',{password:document.querySelector('#password').value});document.querySelector('#password').value='';showDashboard();await loadOrders();}catch(error){document.querySelector('#loginError').textContent=error.message;}finally{button.disabled=false;}};
+document.querySelector('#logout').onclick=async()=>{try{await api('/api/admin/logout','POST',{});}finally{showLogin();}};
+document.querySelectorAll('.tabs button').forEach(button=>button.onclick=()=>{document.querySelectorAll('.tabs button').forEach(tab=>tab.classList.toggle('on',tab===button));document.querySelector('#orders').style.display=button.dataset.tab==='orders'?'':'none';document.querySelector('#products').style.display=button.dataset.tab==='products'?'':'none';button.dataset.tab==='products'?loadProducts():loadOrders();});
+
+async function loadOrders(){try{document.querySelector('#globalError').textContent='';const orders=await api('/api/admin/orders');document.querySelector('#orders').innerHTML=orders.map(order=>{
+  const status=order.status,actions=[];
+  if(['payment_pending','payment_link_sent','placed'].includes(status)){actions.push(`<button data-action="checkout" data-id="${esc(order.id)}">Create / copy checkout message</button>`);if(!order.payment_session_id)actions.push(`<button class="alt" data-action="cancel" data-id="${esc(order.id)}">Cancel unpaid</button>`);}
+  if(order.payment_status==='paid'&&order.shipment_status==='processing')actions.push(`<input id="tracking-${esc(order.id)}" placeholder="Courier + tracking reference"><button data-action="ship" data-id="${esc(order.id)}">Mark shipped</button>`);
+  if(order.shipment_status==='shipped')actions.push(`<button data-action="deliver" data-id="${esc(order.id)}">Record delivered</button>`);
+  if(order.protection_status==='dispute_open')actions.push(`<button class="alt" data-action="close-dispute" data-id="${esc(order.id)}">Resolve without refund</button>`,`<button data-action="refund" data-id="${esc(order.id)}">Request Cashfree refund</button>`);
+  if(['buyer_confirmation_pending','settlement_eligible'].includes(order.protection_status))actions.push(`<button data-action="refund" data-id="${esc(order.id)}">Request Cashfree refund</button>`);
+  if(order.status==='refund_pending'&&order.refund_status!=='unverified_legacy')actions.push(`<button data-action="reconcile-refund" data-id="${esc(order.id)}">Check refund status</button>`);
+  const tel=String(order.phone||'').replace(/\D/g,'');
+  return `<article class="o"><div class="top"><b>${esc(order.id)}</b><span class="status ${esc(status)}">${esc(status.replaceAll('_',' '))}</span></div>
+    <div style="margin-top:8px">${esc(order.customer_name)} · ${esc(order.phone)} · <b>${inr(order.total)}</b></div>
+    <div class="muted">Payment: ${esc(order.payment_status)} · Shipment: ${esc(order.shipment_status)} · Protection: ${esc(order.protection_status)}</div>
+    <div class="muted">${order.items.map(item=>`${esc(item.name)} × ${Number(item.qty)}`).join(' · ')}</div>
+    <details class="details"><summary>Delivery details (restricted)</summary><p>${esc(order.address)}</p>${order.tracking?`<p>Tracking: ${esc(order.tracking)}</p>`:''}</details>
+    ${order.refund_status?`<div class="muted">Refund: ${esc(order.refund_status)} · Ref: ${esc(order.refund_reference||'pending provider reference')}</div>`:''}
+    ${order.refund_status==='unverified_legacy'?'<div class="notice">Legacy refund has no provider reference. Check Cashfree Dashboard history before telling the buyer it is complete.</div>':''}
+    ${order.disputeWindowEnds&&['buyer_confirmation_pending','settlement_eligible'].includes(order.protection_status)?`<div class="muted">Issue window ends ${new Date(order.disputeWindowEnds).toLocaleString()} · Buyer confirmed: ${order.buyer_confirmed_at?'yes':'not yet'}</div>`:''}
+    <div class="actions">${actions.join('')}<a class="alt" target="_blank" rel="noopener" href="https://wa.me/91${encodeURIComponent(tel)}?text=${encodeURIComponent('Hello, about order '+order.id)}">Message buyer</a></div>
+    <details class="details" data-id="${esc(order.id)}"><summary>Order event history</summary><div class="history muted">Open to load events…</div></details></article>`;
+  }).join('')||'<p class="muted">No orders yet.</p>';
+  document.querySelectorAll('#orders details[data-id]').forEach(details=>details.ontoggle=async()=>{if(details.open){try{const events=await api(`/api/admin/orders/${encodeURIComponent(details.dataset.id)}/events`);details.querySelector('.history').innerHTML=events.map(event=>`${esc(event.created_at)} — <b>${esc(event.type)}</b> ${esc(event.note||'')}`).join('<br>')||'No events recorded.';}catch(error){details.querySelector('.history').textContent=error.message;}}});
+}catch(error){document.querySelector('#globalError').textContent=error.message;}}
+
+document.querySelector('#orders').addEventListener('click',async(event)=>{const button=event.target.closest('button[data-action]');if(!button)return;const {id,action}=button.dataset;button.disabled=true;try{
+  if(action==='checkout'){const result=await api(`/api/admin/orders/${encodeURIComponent(id)}/checkout`,'POST',{});try{await navigator.clipboard.writeText(result.whatsappText);alert('Order and secure tracking/payment message copied. Paste it into WhatsApp; the buyer must open Cashfree checkout from the tracking page.');}catch{prompt('Copy this order message into WhatsApp:',result.whatsappText);}}
+  if(action==='ship'){const tracking=document.querySelector(`#tracking-${CSS.escape(id)}`).value;await api(`/api/admin/orders/${encodeURIComponent(id)}/ship`,'POST',{tracking});}
+  if(action==='deliver'){if(confirm('Record this shipment as delivered? This starts the disclosed buyer issue window.'))await api(`/api/admin/orders/${encodeURIComponent(id)}/deliver`,'POST',{});}
+  if(action==='cancel'){if(confirm('Cancel this unpaid order?'))await api(`/api/admin/orders/${encodeURIComponent(id)}/cancel`,'POST',{});}
+  if(action==='close-dispute'){const note=prompt('Resolution note (required):');if(note)await api(`/api/admin/orders/${encodeURIComponent(id)}/close-dispute`,'POST',{note});}
+  if(action==='refund'){const note=prompt('Refund note (optional):');if(note!==null&&confirm('Request a full refund from Cashfree? It will remain pending until Cashfree confirms.'))await api(`/api/admin/orders/${encodeURIComponent(id)}/refund`,'POST',{note});}
+  if(action==='reconcile-refund')await api(`/api/admin/orders/${encodeURIComponent(id)}/refund/reconcile`,'POST',{});
+  await loadOrders();
+}catch(error){alert(error.message);button.disabled=false;}});
+
+async function loadProducts(){try{const products=await api('/api/products');document.querySelector('#products').innerHTML=`<p class="muted">Replace sample illustrations with genuine product photographs by placing files in public/img and using their /img/... path. This admin tool does not upload files.</p>
+  <form class="form" id="addProduct"><input name="name" placeholder="Product name" required maxlength="120"><input name="fabric" placeholder="Fabric / weave" maxlength="120"><input name="price" type="number" min="1" step="1" placeholder="Price in rupees" required><input name="image" placeholder="Image path, e.g. /img/saree.jpg" required><button type="submit">Add product</button></form>
+  ${products.map(product=>`<article class="o top"><div><b>${esc(product.name)}</b> · ${inr(product.price)}<div class="muted">${esc(product.fabric)} · ${esc(product.image)}</div></div><div class="actions"><button class="alt" data-stock="${Number(product.id)}" data-value="${product.in_stock?0:1}">${product.in_stock?'Mark unavailable':'Mark available'}</button></div></article>`).join('')}`;
+  document.querySelector('#addProduct').onsubmit=async(event)=>{event.preventDefault();try{await api('/api/admin/products','POST',Object.fromEntries(new FormData(event.target)));event.target.reset();loadProducts();}catch(error){alert(error.message);}};
+  document.querySelectorAll('[data-stock]').forEach(button=>button.onclick=async()=>{try{await api(`/api/admin/products/${button.dataset.stock}/stock`,'POST',{in_stock:button.dataset.value==='1'});loadProducts();}catch(error){alert(error.message);}});
+}catch(error){document.querySelector('#globalError').textContent=error.message;}}
+init();
+</script></body></html>

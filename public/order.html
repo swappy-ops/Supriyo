@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#f7f3ed"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>Track your order</title><script src="https://sdk.cashfree.com/js/v3/cashfree.js" defer></script>
+<style>
+  :root{--ink:#29231f;--muted:#766b62;--bg:#f7f3ed;--card:#fffdfa;--line:#e8ddd1;--accent:#862d46;--green:#167846;--red:#a51e2b}
+  *{box-sizing:border-box}body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink)}main{max-width:620px;margin:0 auto;padding:26px 16px 60px}
+  .brand{font:600 14px Georgia,serif;color:var(--accent);letter-spacing:.12em;text-transform:uppercase}h1{font:500 31px Georgia,serif;margin:9px 0 5px}.muted{color:var(--muted);font-size:13px;line-height:1.55}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:17px;margin-top:14px;box-shadow:0 7px 20px #33251b08}.badge{display:inline-block;padding:5px 10px;border-radius:999px;background:#f3e4e9;color:var(--accent);font-size:12px;font-weight:700}
+  .steps{display:flex;gap:5px;margin:14px 0 5px}.step{height:5px;flex:1;border-radius:4px;background:var(--line)}.step.on{background:var(--accent)}.row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #eee7df;font-size:14px}.row:last-child{border:0}.total{font-weight:750}
+  a.btn,button{display:block;width:100%;text-align:center;text-decoration:none;background:var(--accent);color:white;border:0;border-radius:10px;padding:13px;font-size:14px;font-weight:700;margin-top:11px;cursor:pointer}.ghost{background:#fff;color:var(--ink);border:1px solid var(--line)}
+  input,textarea{width:100%;padding:11px;margin-top:8px;border:1px solid #d8cbbf;border-radius:9px;font:inherit;background:#fff}textarea{resize:vertical}.err{color:var(--red);font-size:13px;margin-top:8px}.good{color:var(--green)}.small{font-size:11px}.policy{background:#f7f0e6;padding:12px;border-radius:9px;margin-top:12px;font-size:12px;line-height:1.6;color:#615448}
+  .loading{padding:35px 0;text-align:center;color:var(--muted)}
+</style>
+</head>
+<body><main>
+  <div class="brand" id="store">Saree Store</div><h1 id="title">Your order</h1><div class="muted" id="sub"></div>
+  <div id="lookup" class="card" style="display:none"><b>Verify it’s your order</b><div class="muted">Enter the last 4 digits of the phone number used at checkout.</div><input id="p4" inputmode="numeric" maxlength="4" placeholder="Last 4 digits"><button id="go" type="button">View order</button><div class="err" id="lerr"></div></div>
+  <div id="view"><div class="loading">Loading order details…</div></div>
+</main>
+<script>
+const $=(s)=>document.querySelector(s),inr=(n)=>'₹'+Number(n).toLocaleString('en-IN');
+const esc=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const qs=new URLSearchParams(location.search),id=qs.get('id');let p4=qs.get('p')||'',order=null;
+const labels={payment_pending:'Awaiting payment',payment_link_sent:'Awaiting payment',processing:'Paid · preparing to ship',shipped:'On the way',buyer_confirmation_pending:'Delivered · protection window open',dispute_open:'Issue raised · under review',refund_pending:'Refund requested · awaiting Cashfree',refunded:'Refund confirmed',settlement_eligible:'Protection window ended · internal review',settled:'Seller-recorded settlement',cancelled:'Cancelled'};
+const flow=['payment_pending','processing','shipped','buyer_confirmation_pending','settlement_eligible'];
+
+async function load(){
+  if(!id){$('#title').textContent='Order not found';$('#view').innerHTML='';return;}
+  $('#sub').textContent='Order '+id;
+  if(!/^\d{4}$/.test(p4)){$('#lookup').style.display='block';$('#view').innerHTML='';return;}
+  try{
+    let r=await fetch(`/api/orders/${encodeURIComponent(id)}?p=${encodeURIComponent(p4)}`);
+    if(!r.ok){$('#lookup').style.display='block';$('#view').innerHTML='';$('#lerr').textContent='No match. Check the digits and try again.';return;}
+    order=await r.json();
+    if(order.paymentStatus!=='paid'&&['payment_pending','payment_link_sent'].includes(order.status)){
+      const verified=await fetch(`/api/orders/${encodeURIComponent(id)}/verify-payment`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:p4})});
+      if(verified.ok){const result=await verified.json();order.status=result.status;order.paymentStatus=result.paymentStatus;order.shipmentStatus=result.shipmentStatus;}
+    }
+    show(order);
+  }catch{$('#view').innerHTML='<div class="card err">Order details could not be loaded. Check your connection and refresh.</div>';}
+}
+
+function show(o){
+  $('#lookup').style.display='none';const idx=flow.indexOf(o.status);
+  const progress=flow.map((_,i)=>`<div class="step ${idx>=0&&i<=idx?'on':''}"></div>`).join('');
+  const ends=o.disputeWindowEnds?new Date(o.disputeWindowEnds):null;
+  const open=['buyer_confirmation_pending','settlement_eligible'].includes(o.protectionStatus)&&ends&&ends>new Date();
+  const canConfirm=o.shipmentStatus==='delivered'&&!o.buyerConfirmed&&open;
+  $('#view').innerHTML=`<div class="card"><span class="badge">${esc(labels[o.status]||o.status)}</span><div class="steps">${progress}</div>
+    <div class="muted">Payment: <b>${esc(o.paymentStatus)}</b> · Delivery: <b>${esc(o.shipmentStatus)}</b></div>
+    ${o.tracking?`<p class="muted">Tracking reference: ${esc(o.tracking)}</p>`:''}
+    ${['payment_pending','payment_link_sent'].includes(o.status)?`<button id="retryPay" type="button">${o.hasCheckout?'Continue to Cashfree checkout':'Start secure payment'}</button><div class="err" id="payErr"></div>`:''}
+    ${canConfirm?'<button class="ghost" id="confirmDelivery" type="button">Confirm I received this order</button>':''}
+    ${o.buyerConfirmed?'<p class="muted good">You confirmed delivery. Your issue-report window remains open until it ends.</p>':''}
+  </div>
+  <div class="card">${o.items.map(i=>`<div class="row"><span>${esc(i.name)} × ${Number(i.qty)}</span><b>${inr(i.price*i.qty)}</b></div>`).join('')}<div class="row total"><span>Total</span><span>${inr(o.total)}</span></div></div>
+  ${o.status==='dispute_open'?'<div class="card"><b>Your issue is recorded</b><p class="muted">The seller will review it and update your order. Protection tracking does not hold funds in escrow.</p></div>':''}
+  ${o.status==='refund_pending'?`<div class="card muted">Refund state: ${esc(o.refundStatus||'pending')}. A refund is complete only when Cashfree confirms it.</div>`:''}
+  ${open?`<div class="card"><b>Report a delivery issue</b><div class="muted">You can raise an issue until ${ends.toLocaleString()} (${Number(o.protectionWindowDays)} days from the seller’s delivery record).</div><textarea id="reason" rows="3" maxlength="1000" placeholder="What went wrong?"></textarea><button class="ghost" id="dispute" type="button">Submit issue</button><div class="err" id="derr"></div></div>`:''}
+  ${o.status==='settlement_eligible'?'<div class="policy"><b>Internal status only.</b> This means the disclosed issue window ended without an open dispute. It does not mean the store or Cashfree held funds in escrow or released a payment.</div>':''}
+  ${o.storeWhatsapp?`<a class="btn ghost" href="https://wa.me/${encodeURIComponent(o.storeWhatsapp)}?text=${encodeURIComponent('Hello, I am contacting you about order '+o.id)}" target="_blank" rel="noopener">Contact the seller on WhatsApp</a>`:'<p class="muted">The seller has not configured WhatsApp contact yet.</p>'}
+  <p class="policy">Cashfree collects the payment. Buyer confirmation and issue handling are store records, not legal escrow. Cashfree’s normal merchant settlement process is separate from this protection workflow.</p>`;
+  $('#retryPay')?.addEventListener('click',retryPayment);
+  $('#confirmDelivery')?.addEventListener('click',confirmDelivery);
+  $('#dispute')?.addEventListener('click',submitDispute);
+}
+
+async function retryPayment(){
+  const button=$('#retryPay');button.disabled=true;button.textContent='Checking payment…';
+  try{const r=await fetch(`/api/orders/${encodeURIComponent(id)}/checkout`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:p4})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not start checkout.');
+    if(typeof Cashfree!=='function')throw new Error('Cashfree checkout did not load. Refresh and try again.');
+    const cf=Cashfree({mode:d.checkout.mode});const result=await cf.checkout({paymentSessionId:d.checkout.paymentSessionId,redirectTarget:'_self'});if(result?.error)throw new Error(result.error.message||'Cashfree checkout failed to open.');
+  }catch(e){const error=$('#payErr');if(error)error.textContent=e.message;button.disabled=false;button.textContent='Retry secure payment';}
+}
+async function confirmDelivery(){const button=$('#confirmDelivery');button.disabled=true;try{const r=await fetch(`/api/orders/${encodeURIComponent(id)}/confirm-delivery`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:p4})});const d=await r.json();if(!r.ok)throw new Error(d.error);await load();}catch(e){button.disabled=false;button.textContent=e.message||'Could not record confirmation';}}
+async function submitDispute(){const reason=$('#reason').value.trim();const button=$('#dispute');button.disabled=true;try{const r=await fetch(`/api/orders/${encodeURIComponent(id)}/dispute`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:p4,reason})});const d=await r.json();if(!r.ok)throw new Error(d.error);await load();}catch(e){$('#derr').textContent=e.message;button.disabled=false;}}
+$('#go').onclick=()=>{p4=$('#p4').value.trim();load();};load();
+</script>
+</body></html>
