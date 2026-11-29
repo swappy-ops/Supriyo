@@ -5,6 +5,10 @@ node_modules/
 store.db
 store.db-shm
 store.db-wal
+data/
+ADMIN_LOGIN.local.txt
+host.out.log
+host.err.log
 *.log
 .playwright-mcp/
 writing-block-2026-11-29.md

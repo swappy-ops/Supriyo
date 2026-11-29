@@ -127,6 +127,21 @@ npm test
 
 The suite uses a temporary SQLite DB and mocked Cashfree HTTP calls. It covers server startup, catalogue and order validation, idempotency, server pricing, uncertain/expired/active payment-session retry logic, signature verification, provider-side payment verification, payment/refund webhook handling, shipment/delivery, buyer confirmation, disputes, internal settlement eligibility, refund reconciliation/retry, admin authorization and SQLite integrity. A passing mock suite is not proof that the merchant’s live Sandbox keys/webhook URL have been configured correctly.
 
+### Live verification scripts
+
+With the store running (`npm run host:pc`), these check the real instance and the real Sandbox. They print PASS/FAIL lines only and never print passwords, hashes or API keys:
+
+```powershell
+node scripts/live-checks.js         # auth, webhook signature, rate/origin checks, secret leakage
+node scripts/cashfree-probe.js      # validates Sandbox credentials without exposing them
+node scripts/provider-checks.js     # notify/return URLs, duplicate webhook, refund reconcile
+node scripts/protection-flow.js     # ship → deliver → confirm → dispute → close → refund
+node scripts/admin-settings-check.js # SQLite integrity + admin settings endpoints
+node scripts/event-counts.js <orderId>  # event trail counts for one order
+```
+
+Admin credentials for the local dashboard are written to the gitignored `ADMIN_LOGIN.local.txt` when the admin password is rotated (`node scripts/configure-pilot.js` also sets the seller WhatsApp number).
+
 ## Deployment and persistence
 
 Use a Node host with a **persistent writable disk** (a small VPS or a managed Node service with an attached persistent volume). Set `DATABASE_PATH` to that mounted disk, set `PUBLIC_URL` to the public HTTPS URL, set `NODE_ENV=production`, and keep `CASHFREE_ENV=sandbox` until the Sandbox end-to-end check is complete. Ephemeral/serverless filesystems can lose the SQLite database and are not suitable unless a persistent disk is explicitly mounted. Back up the SQLite database and its WAL state using a SQLite-aware backup method (for example, SQLite’s online backup API or a clean shutdown plus a consistent backup); test restores. Restrict file access to the application account.
@@ -135,10 +150,10 @@ Production Cashfree mode requires explicitly setting `CASHFREE_ENV=production`, 
 
 ## Production-readiness checklist
 
-- [ ] Replace sample illustrations with actual saree photos; verify catalogue claims/prices/availability.
-- [ ] Set seller WhatsApp number and store identity; run a real buyer handoff test.
-- [ ] Set a strong admin password hash and HTTPS-only host; test login/logout and backups.
-- [ ] Configure Cashfree Sandbox keys and public webhook URL; test hosted checkout, webhook, payment verification, expired-session retry and refund reconciliation in the merchant dashboard.
+- [ ] Replace sample illustrations with actual saree photos; verify catalogue claims/prices/availability. *(still outstanding — sample art is labelled in the UI)*
+- [x] Set seller WhatsApp number and store identity; run a real buyer handoff test. *(number set and the encoded `wa.me` URL verified; no message was sent)*
+- [x] Set a strong admin password hash and HTTPS-only host; test login/logout and backups. *(password rotated; login/logout/session invalidation re-tested; HTTPS provided by the tunnel; backups created at startup)*
+- [x] Configure Cashfree Sandbox keys and public webhook URL; test hosted checkout, webhook, payment verification, expired-session retry and refund reconciliation in the merchant dashboard. *(done live: checkout, success/failure/pending payments, inbound + duplicate webhook, status refresh, refund request/reconcile)*
 - [ ] Confirm Cashfree PG refund support and account configuration; confirm merchant settlement operations independently.
 - [ ] Set persistent SQLite storage, backup schedule and restore test. Keep a single process per DB.
 - [ ] Publish the seller’s clear delivery, returns, issue-window and inactivity policy. Obtain any legal/compliance review required for the business.

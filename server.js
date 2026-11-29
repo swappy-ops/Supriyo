@@ -100,6 +100,8 @@ app.post(['/webhooks/cashfree', '/api/webhooks/cashfree'], express.raw({ type: '
   const data = payload.data || {};
   // PG refund webhooks carry their order ID inside data.refund (not data.order).
   const providerOrderId = data.order?.order_id || data.refund?.order_id || data.auto_refund?.order_id || data.order_id || payload.order_id;
+  // Order ID and event type only — never customer or payment credentials.
+  console.log(`[cashfree-webhook] accepted: ${String(payload.type || payload.event || 'unknown').slice(0, 60)} for ${String(providerOrderId || 'unknown-order').slice(0, 60)}`);
   const attempt = providerOrderId && db.prepare('SELECT order_id FROM checkout_attempts WHERE cf_order_id = ?').get(String(providerOrderId));
   const order = attempt ? getOrder(attempt.order_id) : (providerOrderId && getOrder(providerOrderId));
   if (!order) return res.status(200).send('Ignored unknown order');
@@ -414,7 +416,11 @@ app.post('/api/orders/:id/verify-payment', async (req, res, next) => {
       for (const providerOrderId of providerOrders) {
         const payments = await cashfree.fetchPayments(providerOrderId);
         for (const payment of Array.isArray(payments) ? payments : []) {
-          if (payment.cf_payment_id && String(payment.payment_status).toUpperCase() === 'SUCCESS') await applyPaymentStatus(order, payment, payment.cf_payment_id, providerOrderId);
+          // Record provider-confirmed successes and terminal failures so a status
+          // refresh reflects a failed attempt; non-terminal states are ignored.
+          const providerStatus = String(payment.payment_status || '').toUpperCase();
+          const terminalFailure = ['FAILED', 'USER_DROPPED', 'CANCELLED', 'VOID'].includes(providerStatus);
+          if (payment.cf_payment_id && (providerStatus === 'SUCCESS' || terminalFailure)) await applyPaymentStatus(order, payment, payment.cf_payment_id, providerOrderId);
         }
       }
     }

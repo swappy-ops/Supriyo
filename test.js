@@ -231,6 +231,16 @@ const { hashPassword } = require('./password');
     paymentsByOrder.set(`${second.json.id}-R2`, [{ cf_payment_id: 'pay-verify', order_id: `${second.json.id}-R2`, payment_status: 'SUCCESS', payment_amount: second.json.total, payment_currency: 'INR' }]);
     const verifyPayment = await post(`/api/orders/${second.json.id}/verify-payment`, { p: '1111' });
     assert.equal(verifyPayment.json.paymentStatus, 'paid'); ok('tracking return verifies payment across Cashfree retry attempts server-side');
+
+    const failedAttempt = await post('/api/orders', { name: 'Vikram', phone: '9222222222', address: '7 Palm Street, Hyderabad 500001', items: [{ id: products[2].id, qty: 1 }] }, { 'Idempotency-Key': 'failed-pay-order-01' });
+    assert.equal(failedAttempt.status, 201);
+    paymentsByOrder.set(failedAttempt.json.id, [{ cf_payment_id: 'pay-failed-1', order_id: failedAttempt.json.id, payment_status: 'FAILED', payment_amount: failedAttempt.json.total, payment_currency: 'INR' }]);
+    const failedRefresh = await post(`/api/orders/${failedAttempt.json.id}/verify-payment`, { p: '2222' });
+    assert.equal(failedRefresh.json.paymentStatus, 'failed');
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM events WHERE order_id=? AND type='payment_failed'").get(failedAttempt.json.id).c, 1);
+    assert.equal(db.prepare("SELECT status FROM payments WHERE cf_payment_id='pay-failed-1'").get().status, 'FAILED');
+    ok('payment status refresh records a provider-confirmed failed payment so the buyer can retry');
+    paymentsByOrder.delete(failedAttempt.json.id);
     assert.equal((await post(`/api/orders/${second.json.id}/dispute`, { p: '1111', reason: 'Not delivered as expected' })).status, 400); ok('dispute cannot be opened before delivery');
     db.prepare("UPDATE orders SET status='buyer_confirmation_pending', payment_status='paid', shipment_status='delivered', protection_status='buyer_confirmation_pending', delivered_at=datetime('now','-10 days') WHERE id=?").run(second.json.id);
     assert.equal((await post(`/api/orders/${second.json.id}/dispute`, { p: '1111', reason: 'The seller marked delivered but no package arrived.' })).status, 400); ok('dispute is refused after configured window closes');

@@ -88,6 +88,11 @@ async function fetchRefund(orderId, refundId) {
 function verifyWebhook(rawBody, signature, timestamp) {
   const secret = process.env.CASHFREE_SECRET_KEY || process.env.CASHFREE_CLIENT_SECRET;
   if (!secret || typeof rawBody !== 'string' || !signature || !timestamp || !/^\d{1,20}$/.test(String(timestamp))) return false;
+  // Reject replays of previously captured webhooks: the signed timestamp must be
+  // within 10 minutes of now (Cashfree sends epoch seconds; tolerate epoch ms).
+  const stamp = Number(String(timestamp));
+  const stampMs = stamp < 1e12 ? stamp * 1000 : stamp;
+  if (!Number.isFinite(stampMs) || Math.abs(Date.now() - stampMs) > 10 * 60 * 1000) return false;
   const expected = crypto.createHmac('sha256', secret).update(String(timestamp) + rawBody).digest();
   let received;
   try { received = Buffer.from(String(signature), 'base64'); } catch { return false; }
