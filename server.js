@@ -2,7 +2,7 @@ require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
 const path = require('path');
-const { db, logEvent } = require('./db');
+const { db, logEvent, createStartupBackup } = require('./db');
 const cashfree = require('./cashfree');
 const { verifyPassword } = require('./password');
 
@@ -19,17 +19,18 @@ const phone10 = (s) => {
   const d = digits(s);
   return d.length === 12 && d.startsWith('91') ? d.slice(2) : d;
 };
-const whatsapp = () => digits(process.env.SELLER_WHATSAPP_NUMBER || process.env.WHATSAPP_NUMBER || '');
+const whatsapp = () => digits(db.prepare("SELECT value FROM app_settings WHERE key = 'seller_whatsapp_number'").get()?.value || process.env.SELLER_WHATSAPP_NUMBER || process.env.WHATSAPP_NUMBER || '');
 const storeName = () => String(process.env.STORE_NAME || 'Saree Store').slice(0, 80);
-const protectionDays = () => {
-  const n = Number(process.env.PROTECTION_WINDOW_DAYS || process.env.DISPUTE_WINDOW_DAYS || 3);
-  return Number.isInteger(n) && n >= 1 && n <= 30 ? n : 3;
+const publicUrl = () => String(process.env.PUBLIC_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/$/, '');
+const protectionHours = () => {
+  const n = Number(process.env.PROTECTION_WINDOW_HOURS || 48);
+  return Number.isInteger(n) && n >= 1 && n <= 720 ? n : 48;
 };
 const newOrderId = () => `SR-${crypto.randomBytes(12).toString('hex').toUpperCase()}`;
 const getOrder = (id) => db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
 const money = (n) => Number(n).toLocaleString('en-IN');
 const setOrder = (id, fields) => {
-  const allowed = new Set(['status', 'payment_status', 'shipment_status', 'protection_status', 'payment_link', 'cf_link_id', 'cf_order_id', 'payment_session_id', 'tracking', 'delivered_at', 'buyer_confirmed_at', 'dispute_reason', 'refund_id', 'refund_reference', 'refund_status']);
+  const allowed = new Set(['status', 'payment_status', 'shipment_status', 'protection_status', 'settlement_status', 'settlement_reference', 'settlement_utr', 'settlement_manual_reference', 'manual_payment_reference', 'refund_manual_reference', 'payment_link', 'cf_link_id', 'cf_order_id', 'payment_session_id', 'tracking', 'delivered_at', 'buyer_confirmed_at', 'dispute_reason', 'refund_id', 'refund_reference', 'refund_status']);
   const entries = Object.entries(fields);
   if (!entries.length || entries.some(([key]) => !allowed.has(key))) throw new Error('Invalid order update.');
   db.prepare(`UPDATE orders SET ${entries.map(([key]) => `${key} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`).run(...entries.map(([, value]) => value), id);
@@ -40,7 +41,7 @@ const recordTransition = (id, fields, type, note, auditAction) => db.transaction
   if (auditAction) db.prepare('INSERT INTO admin_audit (action, target_id) VALUES (?, ?)').run(auditAction, id);
 })();
 const recordConditionalTransition = (id, fields, type, note, where, params = [], auditAction) => db.transaction(() => {
-  const allowed = new Set(['status', 'payment_status', 'shipment_status', 'protection_status', 'payment_link', 'cf_link_id', 'cf_order_id', 'payment_session_id', 'tracking', 'delivered_at', 'buyer_confirmed_at', 'dispute_reason', 'refund_id', 'refund_reference', 'refund_status']);
+  const allowed = new Set(['status', 'payment_status', 'shipment_status', 'protection_status', 'settlement_status', 'settlement_reference', 'settlement_utr', 'settlement_manual_reference', 'manual_payment_reference', 'refund_manual_reference', 'payment_link', 'cf_link_id', 'cf_order_id', 'payment_session_id', 'tracking', 'delivered_at', 'buyer_confirmed_at', 'dispute_reason', 'refund_id', 'refund_reference', 'refund_status']);
   const entries = Object.entries(fields);
   if (!entries.length || entries.some(([key]) => !allowed.has(key))) throw new Error('Invalid order update.');
   const result = db.prepare(`UPDATE orders SET ${entries.map(([key]) => `${key} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ? AND ${where}`)
@@ -53,7 +54,7 @@ const recordConditionalTransition = (id, fields, type, note, where, params = [],
 const normalizedDate = (value) => value ? new Date(`${String(value).replace(' ', 'T')}Z`) : null;
 const windowEnds = (order) => {
   const delivered = normalizedDate(order.delivered_at);
-  return delivered ? new Date(delivered.getTime() + protectionDays() * 86400000) : null;
+  return delivered ? new Date(delivered.getTime() + protectionHours() * 3600000) : null;
 };
 const buyerMatches = (order, value) => Boolean(order && /^\d{4}$/.test(String(value || '')) && order.phone.slice(-4) === String(value));
 function buyerOrder(req, res, proof) {
@@ -69,12 +70,13 @@ function buyerOrder(req, res, proof) {
   return order;
 }
 const makeWaMessage = (order, items) => [
-  `Hello ${storeName()}, I have placed an order and would like to confirm availability.`,
+  `Hello ${storeName()}, I have placed an order and would like to confirm availability / coordinate payment.`,
   `Order ID: ${order.id}`,
   '',
   ...items.map((item) => `• ${item.name} × ${item.qty} — ₹${money(item.price * item.qty)}`),
   '',
   `Total: ₹${money(order.total)}`,
+  `Payment state: ${String(order.payment_status || 'pending').toUpperCase()} (unpaid until verified by the seller/provider)`,
   `Customer reference: ${order.customer_name}`,
 ].join('\n');
 
@@ -90,7 +92,7 @@ function rateLimit(key, max, windowMs) {
 }
 
 // Cashfree requires the unmodified raw body for HMAC verification.
-app.post('/webhooks/cashfree', express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+app.post(['/webhooks/cashfree', '/api/webhooks/cashfree'], express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
   const raw = req.body.toString('utf8');
   if (!cashfree.verifyWebhook(raw, req.get('x-webhook-signature'), req.get('x-webhook-timestamp'))) return res.status(401).send('Invalid signature');
   let payload;
@@ -140,8 +142,10 @@ app.post('/webhooks/cashfree', express.raw({ type: '*/*', limit: '1mb' }), async
 app.use(express.json({ limit: '100kb', strict: true }));
 
 app.get('/api/config', (_req, res) => res.json({
-  storeName: storeName(), whatsapp: whatsapp(), protectionWindowDays: protectionDays(), windowDays: protectionDays(),
+  storeName: storeName(), whatsapp: whatsapp(), protectionWindowHours: protectionHours(),
   cashfreeReady: cashfree.configured(), cashfreeMode: cashfree.checkoutMode(),
+  publicUrl: publicUrl(),
+  protectionNotice: `Cashfree collects payment and settles to the merchant under the merchant account’s normal terms. The seller provides a ${protectionHours()}-hour delivery protection policy; this is not escrow and does not pause Cashfree settlement.`,
 }));
 
 app.get('/api/products', (_req, res) => {
@@ -186,6 +190,7 @@ async function ensureCheckout(orderId) {
   let order = getOrder(orderId);
   if (!order) throw Object.assign(new Error('Order not found.'), { status: 404 });
   if (order.payment_status === 'paid' || order.status === 'refunded') throw Object.assign(new Error('This order is no longer awaiting payment.'), { status: 409 });
+  if (order.payment_status === 'authorized') throw Object.assign(new Error('This order has a Cashfree authorisation awaiting capture or void. Contact the seller.'), { status: 409 });
   if (order.status === 'cancelled') throw Object.assign(new Error('This order was cancelled and cannot be paid.'), { status: 409 });
   if (!cashfree.configured()) throw Object.assign(new Error('Cashfree Sandbox keys are not configured. The order is saved; ask the seller to configure checkout.'), { status: 503 });
   if (order.payment_session_id && order.cf_order_id) {
@@ -312,12 +317,14 @@ app.post('/api/orders', async (req, res, next) => {
       try { checkout = await ensureCheckout(order.id); }
       catch (error) { checkoutError = 'Order saved, but secure checkout could not be started. Use the retry button on your tracking page or contact the seller.'; }
     }
-    const trackUrl = `${String(process.env.PUBLIC_URL || '').replace(/\/$/, '')}/order.html?id=${encodeURIComponent(order.id)}&p=${order.phone.slice(-4)}`;
+    const trackUrl = `${publicUrl()}/order.html?id=${encodeURIComponent(order.id)}`;
+    const whatsappText = `${makeWaMessage(order, JSON.parse(order.items))}\n\nTrack this order: ${trackUrl}`;
     res.status(201).json({
       id: order.id, total: order.total, items: JSON.parse(order.items), whatsapp: whatsapp(),
-      whatsappText: `${makeWaMessage(order, JSON.parse(order.items))}\n\nTrack this order: ${trackUrl}`,
-      trackingUrl: `/order.html?id=${encodeURIComponent(order.id)}&p=${order.phone.slice(-4)}`,
-      checkout, checkoutError, status: order.status,
+      whatsappText,
+      whatsappUrl: whatsapp() ? `https://wa.me/${whatsapp()}?text=${encodeURIComponent(whatsappText)}` : null,
+      trackingUrl: `${trackUrl}&p=${order.phone.slice(-4)}`,
+      checkout, checkoutError, status: order.status, paymentStatus: order.payment_status,
     });
   } catch (error) { next(error); }
 });
@@ -327,10 +334,12 @@ function publicView(order) {
   return {
     id: order.id, status: order.status, paymentStatus: order.payment_status,
     shipmentStatus: order.shipment_status, protectionStatus: order.protection_status,
+    settlementStatus: order.settlement_status,
+    protectionNotice: `Cashfree collects payment and settles to the merchant under the merchant account’s normal terms. The seller provides a ${protectionHours()}-hour delivery protection policy; this is not escrow and does not pause Cashfree settlement.`,
     items: JSON.parse(order.items), total: order.total,
     hasCheckout: Boolean(order.payment_session_id && order.payment_status !== 'paid'),
     tracking: order.tracking, disputeWindowEnds: ends?.toISOString() || null,
-    protectionWindowDays: protectionDays(), buyerConfirmed: Boolean(order.buyer_confirmed_at),
+    protectionWindowHours: protectionHours(), buyerConfirmed: Boolean(order.buyer_confirmed_at),
     refundStatus: order.refund_status, storeWhatsapp: whatsapp(),
   };
 }
@@ -356,7 +365,8 @@ async function applyPaymentStatus(order, payment, paymentId, providerOrderId = o
   const currency = String(payment.payment_currency || payment.order_currency || 'INR');
   const actualOrderId = String(payment.order_id || providerOrderId);
   const amountMatches = actualOrderId === providerOrderId && amount === order.total && currency === 'INR';
-  const recordedStatus = status === 'SUCCESS' && !amountMatches ? 'MISMATCH' : (status || 'UNKNOWN');
+  const uncaptured = status === 'SUCCESS' && payment.is_captured === false;
+  const recordedStatus = status === 'SUCCESS' && !amountMatches ? 'MISMATCH' : (uncaptured ? 'UNCAPTURED' : (status || 'UNKNOWN'));
   db.transaction(() => {
     const prior = db.prepare('SELECT status FROM payments WHERE cf_payment_id = ?').get(String(paymentId));
     if (prior && (prior.status === recordedStatus || prior.status === 'SUCCESS' || !status)) return;
@@ -376,6 +386,10 @@ async function applyPaymentStatus(order, payment, paymentId, providerOrderId = o
     }
     if (!amountMatches) {
       logEvent(order.id, 'payment_mismatch', 'Cashfree success did not match the expected order, amount, or currency; held for review.');
+      return;
+    }
+    if (uncaptured) {
+      logEvent(order.id, 'payment_not_captured', 'Cashfree returned an uncaptured payment; it was not marked paid. Verify the payment status in Cashfree.');
       return;
     }
     if (current.payment_status === 'paid') {
@@ -432,7 +446,7 @@ app.post('/api/orders/:id/dispute', (req, res) => {
     return res.status(400).json({ error: 'The protection window is not open for this order.' });
   }
   if (reason.length < 5) return res.status(400).json({ error: 'Please describe the issue (at least 5 characters).' });
-  const opened = recordConditionalTransition(order.id, { status: 'dispute_open', protection_status: 'dispute_open', dispute_reason: reason }, 'dispute_opened', reason,
+  const opened = recordConditionalTransition(order.id, { status: 'dispute_open', protection_status: 'dispute_open', settlement_status: 'dispute_hold', dispute_reason: reason }, 'dispute_opened', reason,
     "shipment_status = 'delivered' AND protection_status IN ('buyer_confirmation_pending','settlement_eligible') AND delivered_at = ? AND julianday(?) > julianday('now')",
     [order.delivered_at, ends.toISOString()]);
   if (!opened) return res.status(409).json({ error: 'The issue window ended or this order changed. Refresh the tracking page.' });
@@ -485,6 +499,16 @@ app.use('/api/admin', (req, res, next) => {
 });
 
 const adminAudit = (action, targetId) => db.prepare('INSERT INTO admin_audit (action, target_id) VALUES (?, ?)').run(action, targetId || null);
+app.get('/api/admin/settings', (_req, res) => res.json({
+  whatsapp: whatsapp(), protectionWindowHours: protectionHours(), cashfreeReady: cashfree.configured(),
+}));
+app.post('/api/admin/settings/whatsapp', (req, res) => {
+  const number = digits((req.body || {}).whatsapp);
+  if (number.length < 10 || number.length > 15) return res.status(400).json({ error: 'Enter a WhatsApp number with country code (10–15 digits).' });
+  db.prepare("INSERT INTO app_settings (key,value) VALUES ('seller_whatsapp_number',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").run(number);
+  adminAudit('set_seller_whatsapp', null);
+  res.json({ ok: true, whatsapp: number });
+});
 app.get('/api/admin/orders', (_req, res) => {
   const orders = db.prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200').all();
   res.json(orders.map((order) => ({
@@ -499,9 +523,11 @@ app.post('/api/admin/orders/:id/checkout', async (req, res, next) => {
   try {
     const order = getOrder(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found.' });
-    const checkout = await ensureCheckout(order.id);
+    const checkout = cashfree.configured() ? await ensureCheckout(order.id) : null;
     adminAudit('create_checkout', order.id);
-    res.json({ checkout, whatsappText: `Hello ${order.customer_name}, your order ${order.id} (₹${money(order.total)}) is ready for secure payment: ${String(process.env.PUBLIC_URL || '').replace(/\/$/, '')}/order.html?id=${order.id}&p=${order.phone.slice(-4)}\nPayment is collected by Cashfree. Protection and disputes are tracked by the store; this is not escrow.` });
+    const trackUrl = `${publicUrl()}/order.html?id=${encodeURIComponent(order.id)}`;
+    const manualNote = checkout ? '' : '\nPayment state: PENDING / UNPAID. Reserve & coordinate on WhatsApp; the seller must verify any UPI/bank payment before marking this order paid.';
+    res.json({ checkout, whatsappText: `${makeWaMessage(order, JSON.parse(order.items))}${manualNote}\n\nTrack this order: ${trackUrl}\nPayment is collected by Cashfree when checkout is enabled. Store protection records do not hold funds in escrow.` });
   } catch (error) { next(error); }
 });
 app.post('/api/admin/orders/:id/ship', (req, res) => {
@@ -515,7 +541,7 @@ app.post('/api/admin/orders/:id/ship', (req, res) => {
 app.post('/api/admin/orders/:id/deliver', (req, res) => {
   const order = getOrder(req.params.id);
   if (!order || order.shipment_status !== 'shipped') return res.status(400).json({ error: 'Order must be shipped first.' });
-  if (!recordConditionalTransition(order.id, { status: 'buyer_confirmation_pending', shipment_status: 'delivered', protection_status: 'buyer_confirmation_pending', delivered_at: new Date().toISOString().replace('T', ' ').slice(0, 19) }, 'delivery_marked', 'Seller explicitly recorded delivery; buyer protection window started.',
+  if (!recordConditionalTransition(order.id, { status: 'buyer_confirmation_pending', shipment_status: 'delivered', protection_status: 'buyer_confirmation_pending', settlement_status: 'protection_window', delivered_at: new Date().toISOString().replace('T', ' ').slice(0, 19) }, 'delivery_marked', `Seller explicitly recorded delivery; ${protectionHours()}-hour buyer protection window started.`,
     "payment_status = 'paid' AND shipment_status = 'shipped'", [], 'mark_delivered')) return res.status(409).json({ error: 'Order state changed. Refresh and review it.' });
   res.json({ ok: true });
 });
@@ -524,9 +550,24 @@ app.post('/api/admin/orders/:id/close-dispute', (req, res) => {
   if (!order || order.protection_status !== 'dispute_open') return res.status(400).json({ error: 'No open dispute exists.' });
   const note = String((req.body || {}).note || '').trim().slice(0, 1000);
   if (note.length < 3) return res.status(400).json({ error: 'Add a short resolution note.' });
-  if (!recordConditionalTransition(order.id, { status: 'buyer_confirmation_pending', protection_status: 'buyer_confirmation_pending' }, 'dispute_closed_no_refund', note,
+  if (!recordConditionalTransition(order.id, { status: 'buyer_confirmation_pending', protection_status: 'buyer_confirmation_pending', settlement_status: 'protection_window' }, 'dispute_closed_no_refund', note,
     "protection_status = 'dispute_open'", [], 'close_dispute')) return res.status(409).json({ error: 'Dispute state changed. Refresh and review it.' });
   res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/manual-payment', (req, res) => {
+  const order = getOrder(req.params.id);
+  const reference = String((req.body || {}).reference || '').trim().slice(0, 120);
+  if (!order || !['pending', 'failed', 'expired'].includes(order.payment_status) || reference.length < 3) {
+    return res.status(400).json({ error: 'An unpaid order and a bank/UPI reference of at least 3 characters are required.' });
+  }
+  const activeCheckout = db.prepare("SELECT 1 FROM checkout_attempts WHERE order_id = ? AND status IN ('CREATING','ACTIVE') LIMIT 1").get(order.id);
+  if (activeCheckout) return res.status(409).json({ error: 'An active Cashfree checkout could still accept payment. Reconcile or expire it before recording a manual payment.' });
+  const changed = recordConditionalTransition(order.id, {
+    status: 'processing', payment_status: 'paid', shipment_status: 'processing', manual_payment_reference: reference,
+  }, 'manual_payment_verified', `Admin verified UPI/bank payment reference ${reference}.`, "payment_status IN ('pending','failed','expired') AND manual_payment_reference IS NULL", [], 'verify_manual_payment');
+  if (!changed) return res.status(409).json({ error: 'Order state changed. Refresh and review it.' });
+  res.json({ ok: true, paymentStatus: 'paid' });
 });
 
 function refundProviderOrderId(order) {
@@ -576,6 +617,22 @@ app.post('/api/admin/orders/:id/refund', async (req, res, next) => {
       return res.status(502).json({ error: 'Refund request status is uncertain. Reconcile it in Cashfree before taking another action.' });
     }
   } catch (error) { next(error); }
+});
+app.post('/api/admin/orders/:id/refund/offline', (req, res) => {
+  const order = getOrder(req.params.id);
+  const reference = String((req.body || {}).reference || '').trim().slice(0, 120);
+  if (!order || order.payment_status !== 'paid' || (!['processing', 'shipped', 'delivered'].includes(order.shipment_status) && !['dispute_open', 'buyer_confirmation_pending', 'settlement_eligible'].includes(order.protection_status))) {
+    return res.status(400).json({ error: 'This order is not eligible for an offline refund record.' });
+  }
+  if (!order.manual_payment_reference && cashfree.configured()) return res.status(409).json({ error: 'Use the Cashfree refund API for a Cashfree-paid order when credentials are configured.' });
+  if (reference.length < 3) return res.status(400).json({ error: 'Enter an actual bank/UPI refund reference (at least 3 characters).' });
+  const changed = recordConditionalTransition(order.id, {
+    status: 'refunded', protection_status: 'refunded', refund_status: 'manual_success',
+    refund_manual_reference: reference,
+  }, 'manual_refund_recorded', `Admin recorded an offline refund using reference ${reference}; this was not confirmed by Cashfree.`,
+  "payment_status = 'paid' AND (refund_id IS NULL OR refund_status IN ('failed','cancelled'))", [], 'record_manual_refund');
+  if (!changed) return res.status(409).json({ error: 'Refund state changed. Refresh and review it.' });
+  res.json({ status: 'manual_success', reference });
 });
 app.post('/api/admin/orders/:id/refund/reconcile', async (req, res, next) => {
   try {
@@ -638,7 +695,10 @@ function autoSettle(now = Date.now()) {
       db.transaction(() => {
         const current = getOrder(order.id);
         if (current.protection_status !== 'buyer_confirmation_pending') return;
-        setOrder(order.id, { status: 'settlement_eligible', protection_status: 'settlement_eligible' });
+        setOrder(order.id, {
+          status: 'settlement_eligible', protection_status: 'settlement_eligible',
+          settlement_status: current.settlement_status === 'dispute_hold' ? 'dispute_hold' : 'eligible',
+        });
         logEvent(order.id, 'settlement_eligible', `Internal eligibility only; ${current.buyer_confirmed_at ? 'buyer had confirmed delivery' : 'buyer did not confirm before the disclosed window ended'}. No funds were released.`);
       })();
     }
@@ -654,14 +714,27 @@ app.use((error, _req, res, _next) => {
   res.status(status).json({ error: status >= 500 ? 'Something went wrong. Please try again.' : error.message });
 });
 
-if (require.main === module) {
+function startServer(port = Number(process.env.PORT || 3000)) {
   if (!process.env.ADMIN_PASSWORD_HASH) console.warn('⚠️ Configure ADMIN_PASSWORD_HASH before using /admin.');
   if (process.env.CASHFREE_ENV === 'production' && process.env.NODE_ENV !== 'production') throw new Error('Cashfree production mode requires NODE_ENV=production so security cookies are Secure.');
   if (process.env.CASHFREE_ENV === 'production' && !process.env.PUBLIC_URL?.startsWith('https://')) throw new Error('Production requires an HTTPS PUBLIC_URL.');
   if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSWORD_HASH) throw new Error('Production requires ADMIN_PASSWORD_HASH before startup.');
   setInterval(autoSettle, 60 * 60 * 1000).unref();
-  const port = Number(process.env.PORT || 3000);
-  app.listen(port, () => console.log(`Store running on http://localhost:${port}`));
+  const server = app.listen(port, () => console.log(`Store running on http://localhost:${port}`));
+  return server;
 }
 
-module.exports = { app, cashfree, autoSettle, applyPaymentStatus, windowEnds };
+function setPublicUrl(url) {
+  const value = String(url || '').replace(/\/$/, '');
+  if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(value)) throw new Error('Expected a live HTTPS trycloudflare.com tunnel URL.');
+  process.env.PUBLIC_URL = value;
+  return value;
+}
+
+if (require.main === module) {
+  createStartupBackup()
+    .then(() => startServer())
+    .catch((error) => { console.error('Startup backup/server failed:', error.message); process.exitCode = 1; });
+}
+
+module.exports = { app, cashfree, autoSettle, applyPaymentStatus, windowEnds, startServer, setPublicUrl };

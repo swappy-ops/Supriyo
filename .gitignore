@@ -7,3 +7,4 @@ store.db-shm
 store.db-wal
 *.log
 .playwright-mcp/
+writing-block-2026-11-29.md

@@ -8,7 +8,8 @@ const { spawnSync } = require('child_process');
 const { hashPassword } = require('./password');
 
 (async () => {
-  const dbPath = path.join(os.tmpdir(), `saree-test-${process.pid}-${Date.now()}.db`);
+  const testDir = fs.mkdtempSync(path.join(os.tmpdir(), `saree-test-${process.pid}-`));
+  const dbPath = path.join(testDir, 'data', 'store.sqlite');
   Object.assign(process.env, {
     DATABASE_PATH: dbPath,
     ADMIN_PASSWORD_HASH: await hashPassword('pilot-admin-secret-123'),
@@ -17,10 +18,10 @@ const { hashPassword } = require('./password');
     CASHFREE_ENV: 'sandbox',
     PUBLIC_URL: 'http://localhost:3000',
     SELLER_WHATSAPP_NUMBER: '919999999999',
-    PROTECTION_WINDOW_DAYS: '3',
+    PROTECTION_WINDOW_HOURS: '48',
   });
-  const { app, cashfree, autoSettle } = require('./server');
-  const { db } = require('./db');
+  const { app, cashfree, autoSettle, applyPaymentStatus, setPublicUrl } = require('./server');
+  const { db, createStartupBackup } = require('./db');
   let n = 0;
   const ok = (label) => console.log(`  ✓ ${++n}. ${label}`);
   let mode = 'PENDING';
@@ -29,6 +30,7 @@ const { hashPassword } = require('./password');
   let refundState = 'PENDING';
   let refundAmountOverride = null;
   let capturedOrder;
+  const realCreatePaymentSession = cashfree.createPaymentSession;
   let paymentAmountOverride = null;
   let failCheckoutAfterProviderCreate = false;
   const checkoutProviderOrderIds = [];
@@ -73,6 +75,25 @@ const { hashPassword } = require('./password');
   try {
     assert.equal((await request('/')).status, 200); ok('server starts and serves storefront');
     assert.equal((await request('/api/config')).json.cashfreeReady, true); ok('public config reports sandbox setup without exposing secrets');
+    const backupPath = await createStartupBackup();
+    assert(fs.existsSync(backupPath));
+    const backupDb = new (require('better-sqlite3'))(backupPath);
+    assert.equal(backupDb.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    backupDb.close();
+    ok('SQLite online startup backup is created and readable');
+    setPublicUrl('https://test-tunnel.trycloudflare.com');
+    assert.equal((await request('/api/config')).json.publicUrl, 'https://test-tunnel.trycloudflare.com');
+    const originalFetch = global.fetch;
+    let providerCreateBody;
+    global.fetch = async (_url, options) => {
+      providerCreateBody = JSON.parse(options.body);
+      return { ok: true, status: 200, json: async () => ({ order_id: 'tunnel-probe-01', payment_session_id: 'session-probe' }) };
+    };
+    await realCreatePaymentSession({ id: 'TUNNEL-PROBE', phone: '9876543210', customer_name: 'Probe', total: 100 }, 'tunnel-probe-01');
+    global.fetch = originalFetch;
+    assert.equal(providerCreateBody.order_meta.return_url, 'https://test-tunnel.trycloudflare.com/order.html?id=TUNNEL-PROBE&p=3210');
+    assert.equal(providerCreateBody.order_meta.notify_url, 'https://test-tunnel.trycloudflare.com/api/webhooks/cashfree');
+    ok('live tunnel URL propagates to Cashfree return and webhook URLs');
     const products = (await request('/api/products')).json;
     assert(products.length >= 6); ok('catalogue products are retrieved');
 
@@ -94,6 +115,7 @@ const { hashPassword } = require('./password');
     assert.equal(order.total, products[0].price * 2); assert.match(order.id, /^SR-[0-9A-F]{24}$/);
     assert.equal(order.checkout.paymentSessionId, `session_${order.id}`); assert.equal(capturedOrder.total, order.total);
     assert(order.whatsappText.includes(order.id) && order.whatsappText.includes('× 2') && order.whatsappText.includes('Track this order'));
+    assert(order.whatsappText.includes('Payment state: PENDING') && order.whatsappText.includes('https://test-tunnel.trycloudflare.com/order.html?id='));
     ok('creates unique order, ignores browser price, creates server-side Cashfree session and WhatsApp handoff');
     const duplicate = await post('/api/orders', validInput, { 'Idempotency-Key': idempotency });
     assert.equal(duplicate.json.id, order.id); assert.equal(db.prepare('SELECT COUNT(*) c FROM orders').get().c, 1); ok('repeated order submission returns same saved order');
@@ -146,11 +168,18 @@ const { hashPassword } = require('./password');
     assert.equal((await post(`/api/orders/${order.id}/confirm-delivery`, { p: '3210' })).status, 200); ok('buyer delivery confirmation is auditable');
     assert.equal((await post(`/api/orders/${order.id}/dispute`, { p: '3210', reason: 'The item is different from the listing.' })).status, 200); ok('buyer can raise an issue during protection window');
     assert.equal(db.prepare('SELECT protection_status FROM orders WHERE id=?').get(order.id).protection_status, 'dispute_open');
+    assert.equal(db.prepare('SELECT settlement_status FROM orders WHERE id=?').get(order.id).settlement_status, 'dispute_hold');
     db.prepare("UPDATE orders SET delivered_at=datetime('now','-10 days') WHERE id=?").run(order.id);
-    autoSettle(); assert.equal(db.prepare('SELECT protection_status FROM orders WHERE id=?').get(order.id).protection_status, 'dispute_open'); ok('open dispute blocks automatic settlement eligibility');
+    autoSettle(); assert.equal(db.prepare('SELECT protection_status FROM orders WHERE id=?').get(order.id).protection_status, 'dispute_open');
+    assert.equal(db.prepare('SELECT settlement_status FROM orders WHERE id=?').get(order.id).settlement_status, 'dispute_hold');
+    ok('open dispute freezes settlement eligibility and blocks auto-advance');
     assert.equal((await adminPost(`/api/admin/orders/${order.id}/close-dispute`, { note: 'Resolved by seller; no refund agreed.' })).status, 200); ok('admin can record a dispute resolution without claiming refund');
     autoSettle(); assert.equal(db.prepare('SELECT protection_status FROM orders WHERE id=?').get(order.id).protection_status, 'settlement_eligible');
     assert.equal(db.prepare('SELECT status FROM orders WHERE id=?').get(order.id).status, 'settlement_eligible'); ok('expired protection window creates internal eligibility only, never settled status');
+    assert.equal(db.prepare('SELECT settlement_status FROM orders WHERE id=?').get(order.id).settlement_status, 'eligible');
+    assert.throws(() => db.prepare("UPDATE orders SET settlement_status='settled' WHERE id=?").run(order.id), /settled requires a provider settlement ID\/UTR or manual payout reference/);
+    assert.equal((await adminPost(`/api/admin/orders/${order.id}/manual-settlement`, { reference: 'bank-utr-manual-001' })).status, 404);
+    ok('no escrow/payout endpoint exists; settlement cannot be marked settled without a reference');
     assert.equal((await adminPost(`/api/admin/orders/${order.id}/refund`, { note: 'Test sandbox refund' })).json.status, 'pending'); ok('Cashfree refund request remains pending until provider confirms');
     assert.equal(db.prepare('SELECT status FROM orders WHERE id=?').get(order.id).status, 'refund_pending');
     refundState = 'SUCCESS'; refundAmountOverride = order.total - 1;
@@ -236,6 +265,41 @@ const { hashPassword } = require('./password');
     assert.equal(db.prepare('SELECT refund_status FROM orders WHERE id=?').get(second.json.id).refund_status, 'pending');
     ok('Cashfree automatic refund notices are audited idempotently without falsely completing the full-order refund');
 
+    assert.equal((await request('/api/config')).json.protectionWindowHours, 48);
+    assert.match((await request('/api/config')).json.protectionNotice, /48-hour delivery protection/);
+    ok('public config reports the 48-hour seller-backed protection window and truthful non-escrow copy');
+
+    const uncapturedOrderResponse = await post('/api/orders', { name: 'Aarav', phone: '9333333333', address: '9 River Road, Kochi 682001', items: [{ id: products[3].id, qty: 1 }] }, { 'Idempotency-Key': 'uncaptured-order-001' });
+    assert.equal(uncapturedOrderResponse.status, 201);
+    const uncapturedOrder = db.prepare('SELECT * FROM orders WHERE id=?').get(uncapturedOrderResponse.json.id);
+    await applyPaymentStatus(uncapturedOrder, {
+      order_id: uncapturedOrder.cf_order_id, payment_status: 'SUCCESS', payment_amount: uncapturedOrder.total,
+      payment_currency: 'INR', is_captured: false,
+    }, 'uncaptured-pay-01', uncapturedOrder.cf_order_id);
+    assert.equal(db.prepare('SELECT payment_status FROM orders WHERE id=?').get(uncapturedOrder.id).payment_status, 'pending');
+    assert.equal(db.prepare('SELECT status FROM payments WHERE cf_payment_id=?').get('uncaptured-pay-01').status, 'UNCAPTURED');
+    ok('a Cashfree payment reported as not captured cannot mark the order paid');
+
+    // Manual/offline refund path: a manually paid order with no Cashfree credentials.
+    const cashfreeAppId = process.env.CASHFREE_APP_ID;
+    delete process.env.CASHFREE_APP_ID;
+    const manualOrderResponse = await post('/api/orders', { name: 'Kabir', phone: '9444444444', address: '12 Lake View Road, Pune 411001', items: [{ id: products[4].id, qty: 1 }] }, { 'Idempotency-Key': 'manual-order-001' });
+    process.env.CASHFREE_APP_ID = cashfreeAppId;
+    assert.equal(manualOrderResponse.status, 201);
+    assert.equal(manualOrderResponse.json.checkout, null);
+    const manualOrderId = manualOrderResponse.json.id;
+    assert.equal((await adminPost(`/api/admin/orders/${manualOrderId}/manual-payment`, { reference: 'UPI-2026-TEST-001' })).status, 200);
+    assert.equal(db.prepare('SELECT payment_status, shipment_status FROM orders WHERE id=?').get(manualOrderId).payment_status, 'paid');
+    assert.equal((await adminPost(`/api/admin/orders/${manualOrderId}/ship`, { tracking: 'Courier M-1' })).status, 200);
+    assert.equal((await adminPost(`/api/admin/orders/${manualOrderId}/deliver`, {})).status, 200);
+    assert.equal(db.prepare('SELECT settlement_status FROM orders WHERE id=?').get(manualOrderId).settlement_status, 'protection_window');
+    assert.equal((await adminPost(`/api/admin/orders/${manualOrderId}/refund/offline`, { reference: 'BANK-REFUND-001' })).json.status, 'manual_success');
+    const manualRow = db.prepare('SELECT status, refund_status, refund_manual_reference FROM orders WHERE id=?').get(manualOrderId);
+    assert.equal(manualRow.status, 'refunded');
+    assert.equal(manualRow.refund_status, 'manual_success');
+    assert.equal(manualRow.refund_manual_reference, 'BANK-REFUND-001');
+    ok('manually paid orders use an explicitly labelled offline refund with a recorded reference');
+
     assert.equal((await post('/api/admin/products', { name: 'XSS <img>', price: 1200, image: 'javascript:alert(1)' }, { Cookie: cookie, Origin: origin, 'X-Requested-With': 'XMLHttpRequest' })).status, 400); ok('product editor rejects unsafe image URLs');
     const added = await adminPost('/api/admin/products', { name: 'Test saree', fabric: 'Cotton silk', price: 2500, image: '/img/placeholder-1.svg' });
     assert.equal(added.status, 201); ok('admin can add validated catalogue product');
@@ -269,5 +333,6 @@ const { hashPassword } = require('./password');
   } finally {
     server.close();
     db.close();
+    fs.rmSync(testDir, { recursive: true, force: true });
   }
 })().catch((error) => { console.error('\n✗ FAILED:', error.message); console.error(error.stack); process.exitCode = 1; });

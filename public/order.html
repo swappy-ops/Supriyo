@@ -12,12 +12,25 @@
   a.btn,button{display:block;width:100%;text-align:center;text-decoration:none;background:var(--accent);color:white;border:0;border-radius:10px;padding:13px;font-size:14px;font-weight:700;margin-top:11px;cursor:pointer}.ghost{background:#fff;color:var(--ink);border:1px solid var(--line)}
   input,textarea{width:100%;padding:11px;margin-top:8px;border:1px solid #d8cbbf;border-radius:9px;font:inherit;background:#fff}textarea{resize:vertical}.err{color:var(--red);font-size:13px;margin-top:8px}.good{color:var(--green)}.small{font-size:11px}.policy{background:#f7f0e6;padding:12px;border-radius:9px;margin-top:12px;font-size:12px;line-height:1.6;color:#615448}
   .loading{padding:35px 0;text-align:center;color:var(--muted)}
+  .foot{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+  .foot-link{color:var(--accent);font-weight:700;text-decoration:none}
+  .foot-policies{margin-top:9px}.foot-policies summary{cursor:pointer;font-weight:700;color:var(--ink)}
+  .foot-policies p{line-height:1.6;margin:9px 0}
 </style>
 </head>
 <body><main>
   <div class="brand" id="store">Saree Store</div><h1 id="title">Your order</h1><div class="muted" id="sub"></div>
   <div id="lookup" class="card" style="display:none"><b>Verify it’s your order</b><div class="muted">Enter the last 4 digits of the phone number used at checkout.</div><input id="p4" inputmode="numeric" maxlength="4" placeholder="Last 4 digits"><button id="go" type="button">View order</button><div class="err" id="lerr"></div></div>
   <div id="view"><div class="loading">Loading order details…</div></div>
+  <footer class="foot">
+    <a class="foot-link" href="/">Contact / back to store</a>
+    <details class="foot-policies"><summary>Policies</summary>
+      <p><b>Delivery protection:</b> 48-hour seller-backed delivery protection after the seller records delivery. Raise an issue inside that window from this page or contact the seller on WhatsApp. This is a seller policy, not escrow, and it does not pause Cashfree settlement.</p>
+      <p><b>Payment:</b> Cashfree collects the payment on its hosted checkout and settles to the merchant under the merchant account’s normal terms. An order is marked paid only after the server verifies the Cashfree payment.</p>
+      <p><b>Refunds:</b> Refunds are issued through Cashfree’s refund API and are complete only when Cashfree confirms success, or with a manually recorded refund reference for manually paid orders.</p>
+      <p><b>Contact:</b> use the WhatsApp button above to reach the seller; include your order ID.</p>
+    </details>
+  </footer>
 </main>
 <script>
 const $=(s)=>document.querySelector(s),inr=(n)=>'₹'+Number(n).toLocaleString('en-IN');
@@ -49,7 +62,8 @@ function show(o){
   const open=['buyer_confirmation_pending','settlement_eligible'].includes(o.protectionStatus)&&ends&&ends>new Date();
   const canConfirm=o.shipmentStatus==='delivered'&&!o.buyerConfirmed&&open;
   $('#view').innerHTML=`<div class="card"><span class="badge">${esc(labels[o.status]||o.status)}</span><div class="steps">${progress}</div>
-    <div class="muted">Payment: <b>${esc(o.paymentStatus)}</b> · Delivery: <b>${esc(o.shipmentStatus)}</b></div>
+     <div class="muted">Payment: <b>${esc(o.paymentStatus)}</b> · Delivery: <b>${esc(o.shipmentStatus)}</b> · Settlement eligibility: <b>${esc(o.settlementStatus||'not_started')}</b></div>
+     <div class="policy"><b>${Number(o.protectionWindowHours||48)}-hour delivery protection (seller-backed, not escrow).</b> Cashfree collects the payment and settles to the merchant on its normal schedule. The seller’s protection period starts only after delivery is recorded.</div>
     ${o.tracking?`<p class="muted">Tracking reference: ${esc(o.tracking)}</p>`:''}
     ${['payment_pending','payment_link_sent'].includes(o.status)?`<button id="retryPay" type="button">${o.hasCheckout?'Continue to Cashfree checkout':'Start secure payment'}</button><div class="err" id="payErr"></div>`:''}
     ${canConfirm?'<button class="ghost" id="confirmDelivery" type="button">Confirm I received this order</button>':''}
@@ -58,10 +72,10 @@ function show(o){
   <div class="card">${o.items.map(i=>`<div class="row"><span>${esc(i.name)} × ${Number(i.qty)}</span><b>${inr(i.price*i.qty)}</b></div>`).join('')}<div class="row total"><span>Total</span><span>${inr(o.total)}</span></div></div>
   ${o.status==='dispute_open'?'<div class="card"><b>Your issue is recorded</b><p class="muted">The seller will review it and update your order. Protection tracking does not hold funds in escrow.</p></div>':''}
   ${o.status==='refund_pending'?`<div class="card muted">Refund state: ${esc(o.refundStatus||'pending')}. A refund is complete only when Cashfree confirms it.</div>`:''}
-  ${open?`<div class="card"><b>Report a delivery issue</b><div class="muted">You can raise an issue until ${ends.toLocaleString()} (${Number(o.protectionWindowDays)} days from the seller’s delivery record).</div><textarea id="reason" rows="3" maxlength="1000" placeholder="What went wrong?"></textarea><button class="ghost" id="dispute" type="button">Submit issue</button><div class="err" id="derr"></div></div>`:''}
-  ${o.status==='settlement_eligible'?'<div class="policy"><b>Internal status only.</b> This means the disclosed issue window ended without an open dispute. It does not mean the store or Cashfree held funds in escrow or released a payment.</div>':''}
+  ${open?`<div class="card"><b>Report a delivery issue</b><div class="muted">You can raise an issue until ${ends.toLocaleString()} (${Number(o.protectionWindowHours||48)} hours from the seller’s delivery record).</div><textarea id="reason" rows="3" maxlength="1000" placeholder="What went wrong?"></textarea><button class="ghost" id="dispute" type="button">Submit issue</button><div class="err" id="derr"></div></div>`:''}
+  ${o.status==='settlement_eligible'?'<div class="policy"><b>Protection window closed.</b> The 48-hour seller-backed delivery protection period ended without an open dispute. This does not mean the store or Cashfree held funds in escrow or released a payment.</div>':''}
   ${o.storeWhatsapp?`<a class="btn ghost" href="https://wa.me/${encodeURIComponent(o.storeWhatsapp)}?text=${encodeURIComponent('Hello, I am contacting you about order '+o.id)}" target="_blank" rel="noopener">Contact the seller on WhatsApp</a>`:'<p class="muted">The seller has not configured WhatsApp contact yet.</p>'}
-  <p class="policy">Cashfree collects the payment. Buyer confirmation and issue handling are store records, not legal escrow. Cashfree’s normal merchant settlement process is separate from this protection workflow.</p>`;
+   <p class="policy">${esc(o.protectionNotice||'Payment is collected by Cashfree. Buyer confirmation and issue handling are store records, not legal escrow. Cashfree settles to the merchant under its own account terms.')}</p>`;
   $('#retryPay')?.addEventListener('click',retryPayment);
   $('#confirmDelivery')?.addEventListener('click',confirmDelivery);
   $('#dispute')?.addEventListener('click',submitDispute);

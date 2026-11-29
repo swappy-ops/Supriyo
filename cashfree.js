@@ -11,7 +11,6 @@ const headers = () => ({
   'x-client-secret': process.env.CASHFREE_SECRET_KEY || process.env.CASHFREE_CLIENT_SECRET || '',
 });
 const configured = () => Boolean(headers()['x-client-id'] && headers()['x-client-secret']);
-
 async function request(url, options = {}) {
   const response = await fetch(url, { ...options, signal: options.signal || AbortSignal.timeout(15000), headers: { ...headers(), ...(options.headers || {}) } });
   const payload = await response.json().catch(() => ({}));
@@ -39,7 +38,7 @@ async function createPaymentSession(order, merchantOrderId = order.id) {
     },
     order_meta: {
       return_url: `${publicUrl}/order.html?id=${encodeURIComponent(order.id)}&p=${order.phone.slice(-4)}`,
-      notify_url: `${publicUrl}/webhooks/cashfree`,
+      notify_url: `${publicUrl}/api/webhooks/cashfree`,
     },
   };
   try {

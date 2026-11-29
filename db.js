@@ -2,7 +2,7 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
-const dbPath = process.env.DATABASE_PATH || process.env.DB_PATH || path.join(__dirname, 'store.db');
+const dbPath = process.env.DATABASE_PATH || process.env.DB_PATH || path.join(__dirname, 'data', 'store.sqlite');
 if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
 const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS orders (
   payment_status TEXT NOT NULL DEFAULT 'pending',
   shipment_status TEXT NOT NULL DEFAULT 'unfulfilled',
   protection_status TEXT NOT NULL DEFAULT 'not_started',
+  settlement_status TEXT NOT NULL DEFAULT 'not_started',
+  settlement_reference TEXT,
+  settlement_utr TEXT,
+  settlement_manual_reference TEXT,
+  manual_payment_reference TEXT,
   payment_link TEXT,
   cf_link_id TEXT,
   cf_order_id TEXT,
@@ -39,6 +44,7 @@ CREATE TABLE IF NOT EXISTS orders (
   dispute_reason TEXT,
   refund_id TEXT,
   refund_reference TEXT,
+  refund_manual_reference TEXT,
   refund_status TEXT,
   idempotency_key TEXT UNIQUE,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -89,12 +95,40 @@ for (const [name, ddl] of [
   ['payment_status', "TEXT NOT NULL DEFAULT 'pending'"],
   ['shipment_status', "TEXT NOT NULL DEFAULT 'unfulfilled'"],
   ['protection_status', "TEXT NOT NULL DEFAULT 'not_started'"],
+  ['settlement_status', "TEXT NOT NULL DEFAULT 'not_started'"],
+  ['settlement_reference', 'TEXT'], ['settlement_utr', 'TEXT'], ['settlement_manual_reference', 'TEXT'],
+  ['manual_payment_reference', 'TEXT'], ['refund_manual_reference', 'TEXT'],
   ['cf_order_id', 'TEXT'], ['payment_session_id', 'TEXT'], ['buyer_confirmed_at', 'TEXT'],
   ['dispute_reason', 'TEXT'], ['refund_id', 'TEXT'], ['refund_reference', 'TEXT'],
   ['refund_status', 'TEXT'], ['idempotency_key', 'TEXT'],
   ['request_hash', 'TEXT'],
 ]) addColumn('orders', name, ddl);
 addColumn('payments', 'provider_order_id', 'TEXT');
+db.exec(`
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TRIGGER IF NOT EXISTS orders_settled_requires_reference
+BEFORE UPDATE OF settlement_status ON orders
+WHEN NEW.settlement_status = 'settled'
+ AND NEW.settlement_reference IS NULL
+ AND NEW.settlement_utr IS NULL
+ AND NEW.settlement_manual_reference IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'settled requires a provider settlement ID/UTR or manual payout reference');
+END;
+CREATE TRIGGER IF NOT EXISTS orders_insert_settled_requires_reference
+BEFORE INSERT ON orders
+WHEN NEW.settlement_status = 'settled'
+ AND NEW.settlement_reference IS NULL
+ AND NEW.settlement_utr IS NULL
+ AND NEW.settlement_manual_reference IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'settled requires a provider settlement ID/UTR or manual payout reference');
+END;
+`);
 
 db.exec(`
 INSERT INTO events (order_id, type, note)
@@ -109,6 +143,7 @@ UPDATE orders SET
   payment_status = CASE WHEN status IN ('paid','shipped','delivered','settled','disputed','refunded') THEN 'paid' ELSE payment_status END,
   shipment_status = CASE WHEN status='shipped' THEN 'shipped' WHEN status IN ('delivered','settled','disputed','refunded') THEN 'delivered' WHEN status='paid' THEN 'processing' ELSE shipment_status END,
   protection_status = CASE WHEN status='disputed' THEN 'dispute_open' WHEN status='refunded' THEN 'refund_pending' WHEN status='settled' THEN 'settlement_eligible' WHEN status='delivered' THEN 'buyer_confirmation_pending' ELSE protection_status END,
+  settlement_status = CASE WHEN status IN ('disputed','dispute_open') THEN 'dispute_hold' WHEN status='settled' THEN 'eligible' WHEN status='delivered' THEN 'protection_window' ELSE settlement_status END,
   refund_status = CASE WHEN status='refunded' AND refund_status IS NULL THEN 'unverified_legacy' ELSE refund_status END,
   status = CASE WHEN status='placed' OR status='payment_link_sent' THEN 'payment_pending' WHEN status='disputed' THEN 'dispute_open' WHEN status='delivered' THEN 'buyer_confirmation_pending' WHEN status='settled' THEN 'settlement_eligible' WHEN status='refunded' THEN 'refund_pending' ELSE status END;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idempotency ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -130,4 +165,19 @@ function logEvent(orderId, type, note) {
   db.prepare('INSERT INTO events (order_id, type, note) VALUES (?,?,?)').run(orderId, type, note ? String(note).slice(0, 1000) : null);
 }
 
-module.exports = { db, logEvent };
+async function createStartupBackup() {
+  if (dbPath === ':memory:') return null;
+  const backupDir = path.join(path.dirname(path.resolve(dbPath)), 'backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '');
+  const target = path.join(backupDir, `store-${timestamp}.sqlite`);
+  await db.backup(target);
+  const backups = fs.readdirSync(backupDir)
+    .filter((name) => /^store-\d{8}T\d{9}Z\.sqlite$/.test(name))
+    .sort()
+    .reverse();
+  for (const stale of backups.slice(10)) fs.rmSync(path.join(backupDir, stale), { force: true });
+  return target;
+}
+
+module.exports = { db, dbPath, logEvent, createStartupBackup };

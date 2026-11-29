@@ -5,6 +5,7 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
+    "host:pc": "node scripts/start-pc-host.js",
     "test": "node test.js",
     "admin:hash": "node scripts/hash-admin-password.js"
   },

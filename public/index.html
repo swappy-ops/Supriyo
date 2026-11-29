@@ -69,6 +69,11 @@
   #lightbox { position:fixed;inset:0;background:#000d;display:none;align-items:center;justify-content:center;z-index:20;padding:20px; }
   #lightbox img { max-width:95%;max-height:92%;object-fit:contain;border-radius:8px; }
   footer { border-top:1px solid var(--line);padding:18px 16px 28px;text-align:center;color:var(--muted);font-size:11px; }
+  footer .foot-links { margin-top:8px;font-size:12px; }
+  footer .foot-links a { color:var(--accent);font-weight:700;text-decoration:none; }
+  footer #policies { max-width:640px;margin:10px auto 0;text-align:left; }
+  footer #policies summary { cursor:pointer;font-weight:700;color:var(--ink); }
+  footer #policies p { line-height:1.6;margin:8px 0; }
   @media(min-width:680px){.hero{padding-top:54px;padding-bottom:28px}.grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:17px;padding-left:16px;padding-right:16px}.meta{padding:13px 14px 15px}.name{font-size:16px;min-height:42px}.price{font-size:16px}.add{padding:9px 13px}.section-head{padding:0 16px}}
   @media(min-width:980px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.hero{min-height:220px;align-content:center}}
 </style>
@@ -80,7 +85,7 @@
 </header>
 <section class="hero">
   <div><div class="eyebrow">Thoughtfully chosen textiles</div><h1>Wear a little piece of tradition.</h1><p>Browse our current saree collection. Choose your favourites, place an order, then confirm the details with us on WhatsApp.</p>
-  <div class="trust"><span id="checkoutStatus">Cashfree Sandbox checkout</span><span>Order tracking</span><span><span id="win">3</span>-day issue window after delivery</span></div></div>
+  <div class="trust"><span id="checkoutStatus">Cashfree Sandbox checkout</span><span>Order tracking</span><span><span id="win">48</span>-hour delivery protection</span></div></div>
 </section>
 <div class="notice" id="catalogueNotice">Sample catalogue illustrations — the seller should replace these with actual product photos before taking live orders.</div>
 <div class="section-head"><h2>The collection</h2><span id="productCount"></span></div>
@@ -88,9 +93,9 @@
 <section id="success" aria-live="polite"><div class="success-card">
   <div class="success-icon">✓</div><h2>Order saved</h2><p id="successCopy"></p><div id="successItems" class="order-items"></div>
   <a id="trackLink" class="secondary" style="display:block;text-align:center;text-decoration:none" href="#">Track order</a>
-  <button id="waOrder" class="primary" type="button">Open WhatsApp message</button>
+   <button id="waOrder" class="primary" type="button">Open WhatsApp message</button>
   <button id="payOrder" class="secondary" type="button" style="display:none">Continue to secure payment</button>
-  <p class="note">WhatsApp will open with a prepared message. It is not sent until you press Send in WhatsApp. Cashfree handles payment; the store's delivery and dispute records are not escrow.</p>
+   <p class="note" id="handoffNote">WhatsApp will open with a prepared message. It is not sent until you press Send in WhatsApp. Cashfree handles payment; the store's delivery and dispute records are not escrow.</p>
 </div></section>
 <div id="lightbox" role="dialog" aria-modal="true"><img alt="Enlarged saree product"></div>
 <div id="drawer" aria-hidden="true"><div id="panel" role="dialog" aria-modal="true" aria-labelledby="basketTitle">
@@ -103,9 +108,17 @@
     <div class="err" id="err" role="alert"></div>
     <button class="primary" id="send" type="submit">Place order</button>
   </form>
-  <div class="note">We'll verify your order and open Cashfree's hosted checkout when Sandbox is configured. After delivery, you have <span id="windowDays">3</span> days to report an issue. No escrow is provided.</div>
+   <div class="note" id="checkoutNote">We'll verify your order and open Cashfree's hosted checkout when configured. The seller-backed delivery protection period is <span id="windowHours">48</span> hours from delivery. Cashfree settlement follows the merchant account’s normal schedule; no escrow is provided.</div>
 </div></div>
-<footer>Payment is collected by Cashfree. Delivery updates, buyer confirmation and dispute handling are recorded by the store.</footer>
+<footer>
+  <div>48-hour delivery protection (seller-backed, not escrow). Cashfree collects the payment and settles to the merchant on its normal schedule.</div>
+  <div class="foot-links"><a href="#policies">Policies</a> · <a href="https://wa.me/" id="contactLink">Contact the seller</a></div>
+  <details id="policies"><summary>Policies</summary>
+    <p><b>Delivery protection:</b> 48 hours from the seller’s recorded delivery. Report any issue in that window from your tracking page.</p>
+    <p><b>Payment:</b> collected by Cashfree on its hosted checkout; an order is marked paid only after server-side verification. No escrow is provided.</p>
+    <p><b>Refunds:</b> processed through Cashfree and complete only when Cashfree confirms them.</p>
+  </details>
+</footer>
 <script>
 const $ = (selector) => document.querySelector(selector);
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
@@ -122,8 +135,12 @@ async function init() {
     if (responses.some((response) => !response.ok)) throw new Error('The catalogue could not be loaded. Refresh to try again.');
     [cfg, products] = await Promise.all(responses.map((response) => response.json()));
     $('#store').textContent = cfg.storeName; document.title = cfg.storeName;
-    $('#win').textContent = cfg.protectionWindowDays; $('#windowDays').textContent = cfg.protectionWindowDays;
-    $('#checkoutStatus').textContent = cfg.cashfreeReady ? `Cashfree ${cfg.cashfreeMode} checkout` : 'Cashfree setup pending';
+     $('#win').textContent = cfg.protectionWindowHours; $('#windowHours').textContent = cfg.protectionWindowHours;
+     $('#contactLink').href = cfg.whatsapp ? `https://wa.me/${cfg.whatsapp}` : '#policies';
+     if (!cfg.whatsapp) $('#contactLink').textContent = 'Contact details pending';
+     $('#checkoutStatus').textContent = cfg.cashfreeReady ? `Cashfree ${cfg.cashfreeMode} checkout` : 'WhatsApp reservation · payment verified by seller';
+     $('#send').textContent = cfg.cashfreeReady ? 'Place order' : 'Reserve & Coordinate on WhatsApp';
+     if (!cfg.cashfreeReady) $('#checkoutNote').textContent = `Place a reservation and coordinate manual UPI/bank payment with the seller on WhatsApp. The order remains unpaid until the seller verifies the payment. Seller-backed delivery protection is ${cfg.protectionWindowHours} hours from recorded delivery. No escrow is provided.`;
     $('#productCount').textContent = `${products.length} pieces`;
     const hasSampleArt = products.some((product) => /\/placeholder-\d+\.svg$/.test(product.image));
     $('#catalogueNotice').style.display = hasSampleArt ? '' : 'none';
@@ -185,10 +202,13 @@ $('#checkoutForm').addEventListener('submit', async (event) => {
     $('#successCopy').textContent = `Order ${data.id} is saved at ${inr(data.total)}. Your order summary and payment state are saved securely.`;
     $('#successItems').innerHTML = data.items.map((item) => `<div>${esc(item.name)} × ${item.qty} <span style="float:right">${inr(item.price * item.qty)}</span></div>`).join('') + `<div style="font-weight:700;margin-top:5px">Total <span style="float:right">${inr(data.total)}</span></div>`;
     $('#trackLink').href = data.trackingUrl;
-    $('#waOrder').onclick = () => {
+     $('#waOrder').textContent = data.checkout ? 'Open WhatsApp order message' : 'Reserve & Coordinate on WhatsApp';
+     $('#handoffNote').textContent = data.checkout
+       ? 'WhatsApp opens a prepared message; it is not sent until you press Send. Payment is verified by Cashfree. Store protection records do not hold funds in escrow.'
+       : 'This order is unpaid. Coordinate UPI/bank payment with the seller; it is not marked paid until the seller verifies the receipt. WhatsApp does not send until you press Send.';
+     $('#waOrder').onclick = () => {
       if (!data.whatsapp) { $('#successCopy').textContent = 'The seller has not configured a WhatsApp number. Save the order ID and contact the seller directly.'; return; }
-      const url = `https://wa.me/${encodeURIComponent(data.whatsapp)}?text=${encodeURIComponent(data.whatsappText)}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
+       window.open(data.whatsappUrl, '_blank', 'noopener,noreferrer');
     };
     $('#waOrder').style.display = data.whatsapp ? 'block' : 'none';
     if (!data.whatsapp) $('#successCopy').textContent += ' The seller has not configured WhatsApp; contact details must be shared by the store owner.';

@@ -28,13 +28,14 @@ Edit `.env` before running the application. The included six catalogue images ar
 | --- | --- |
 | `PORT` | HTTP listen port; defaults to `3000`. |
 | `PUBLIC_URL` | Public base URL used for Cashfree return/webhook URLs and order links. Use the actual HTTPS URL outside local development. |
-| `DATABASE_PATH` | SQLite file path; defaults to `./store.db`. `DB_PATH` remains accepted for older deployments. |
+| `DATABASE_PATH` | SQLite file path; defaults to `./data/store.sqlite`. `DB_PATH` remains accepted for older deployments. |
+| `SESSION_SECRET` | Random local runtime secret created by `npm run host:pc` when `.env` is missing. |
 | `CASHFREE_APP_ID` | Cashfree PG app/client ID. |
 | `CASHFREE_SECRET_KEY` | Server-only Cashfree PG secret. Never expose it to the browser or commit it. |
 | `CASHFREE_ENV` | `sandbox` by default; `production` is explicit and requires an HTTPS `PUBLIC_URL`. |
 | `SELLER_WHATSAPP_NUMBER` | Seller WhatsApp number with country code, digits only (for example, `91…`). |
 | `ADMIN_PASSWORD_HASH` | Scrypt hash made with `npm run admin:hash`. Never configure a default password. |
-| `PROTECTION_WINDOW_DAYS` | Buyer issue window from the seller-recorded delivery date (1–30, default 3). |
+| `PROTECTION_WINDOW_HOURS` | Seller-backed delivery protection window in hours from recorded delivery; default `48`. |
 | `STORE_NAME` | Store name shown in the storefront and WhatsApp text. |
 | `NODE_ENV` | Set `production` behind HTTPS to enable Secure admin cookies. |
 
@@ -54,12 +55,37 @@ npm start
 
 Open `http://localhost:3000`. Admin is at `/admin`. Admin sessions are in-memory, expire after eight hours, and are invalidated on process restart. Run one app process per SQLite database; do not load-balance across independent processes expecting shared sessions.
 
+## PC Hosting + Tunnel + Delivery Protection (Option 3)
+
+Run the app on a personal Windows PC (Node.js 20+, npm dependencies installed):
+
+```powershell
+npm run host:pc
+```
+
+The helper creates `.env` from `.env.example` if needed, generates a random `SESSION_SECRET` and a one-time development admin password, and prints those credentials with a warning. Change the generated password/configuration before sharing a tunnel or taking real orders. The helper uses `PORT` (default `3000`) and `DATABASE_PATH` (default `./data/store.sqlite`). It creates a SQLite-aware startup backup in `./data/backups/store-<timestamp>.sqlite` and keeps the newest 10 backups.
+
+If `cloudflared` is installed, the helper starts a temporary Cloudflare HTTPS tunnel, detects the assigned `trycloudflare.com` address, and updates runtime `PUBLIC_URL`. It prints the storefront, `/admin.html`, and `/api/webhooks/cashfree` URLs. Configure that webhook URL in Cashfree Sandbox. The random tunnel URL changes when restarted; the helper updates Cashfree return/notify URLs for new checkouts, but you must update the Cashfree dashboard webhook when the public URL changes. If `cloudflared` is missing, the local server remains running and the helper prints the platform install command (`winget install --id Cloudflare.cloudflared` on Windows or `brew install cloudflared` on macOS). A local-only URL cannot receive Cashfree webhooks.
+
+SQLite runs in WAL mode. The online backup API is used after migrations on each normal server/helper startup; do not copy only the live `.sqlite` file while the server is writing. Keep a single process per database and test restoring a backup.
+
+### Order state machine (Option 3)
+
+`payment_status`, `shipment_status`, `protection_status` and `settlement_status` are separate SQLite fields and never change each other implicitly.
+
+- Flow: `payment_pending` → `paid` → `processing` → `shipped` → `delivered` → `buyer_confirmation_pending`. The 48-hour timer starts when delivery is explicitly recorded by the seller.
+- Buyer opens a dispute inside the window → `protection_status=dispute_open` and `settlement_status=dispute_hold`, which freezes the order so `autoSettle()` cannot advance it to `settlement_eligible`.
+- No dispute after the window → `protection_status=settlement_eligible` and `settlement_status=eligible`. This is an internal seller-policy status only: it does not hold, pause or release money. Cashfree settles to the merchant on its normal schedule.
+- `settlement_status` can never become `settled` without a stored settlement ID/UTR or an explicit manual reference (enforced by a SQLite trigger).
+
+When Cashfree credentials are not configured, buyers can still reserve and coordinate UPI/bank payment through the WhatsApp handoff. Those orders stay unpaid until an admin verifies a real receipt and records its reference. Do not enter an unverified or promised transfer reference.
+
 ## Cashfree Sandbox
 
 1. Create/enable a Cashfree PG Sandbox application and put its **Sandbox** App ID and Secret Key in `.env`.
 2. Keep `CASHFREE_ENV=sandbox`. The server calls `POST /pg/orders` (API version `2026-01-01`) and the client opens Cashfree’s hosted checkout with the returned session ID.
 3. Set `PUBLIC_URL` to the address Cashfree can reach. `localhost` is not reachable from Cashfree; use a secured public development tunnel or deploy a pilot environment.
-4. In the Cashfree Sandbox dashboard, configure a webhook URL of `https://YOUR_HOST/webhooks/cashfree` for payment events. Enable refund event notifications if available for the account. Keep the Cashfree webhook secret consistent with the configured API secret during signing-key rotation.
+4. In the Cashfree Sandbox dashboard, configure a webhook URL of `https://YOUR_HOST/api/webhooks/cashfree` for payment events. Enable refund event notifications if available for the account. Keep the Cashfree webhook secret consistent with the configured API secret during signing-key rotation. The legacy `/webhooks/cashfree` path remains accepted.
 5. The webhook handler verifies `x-webhook-signature` using `x-webhook-timestamp + raw request body` and HMAC-SHA256, then fetches the payment/refund status from Cashfree. It checks order ID, amount and currency before changing local payment/refund state. Refund webhooks use Cashfree’s nested `data.refund.order_id` field. Provider-reported automatic refund notices are audited idempotently for seller review; they do not complete the app’s full-order refund state.
 6. Use a Sandbox buyer/test payment method from Cashfree’s dashboard documentation. Confirm both the redirect-side server verification and a Cashfree webhook delivery in the provider dashboard before considering the external integration verified.
 
@@ -83,9 +109,9 @@ Set `SELLER_WHATSAPP_NUMBER` in international digits-only format. The buyer sees
 
 ## Buyer protection, settlement and limitations
 
-Cashfree payment collection is **not automatically escrow**. This application does not custody funds, hold funds, conditionally release funds, or integrate an approved escrow/settlement product. Normal Cashfree merchant settlement is governed by the merchant account and Cashfree’s policies.
+Cashfree payment collection is **not automatically escrow**. This application does not custody funds or provide legal escrow. Standard PG settlement to the merchant is governed by the merchant account and Cashfree’s policies. The app only records the seller’s 48-hour delivery protection workflow.
 
-When the seller records delivery, the configured issue window starts. The buyer can explicitly confirm receipt (audited) and can raise a dispute during the window. If the buyer is inactive and no dispute is open when the window ends, the order becomes **`settlement_eligible` internally**. That status is only an operational reminder; it does not trigger a fund transfer or mean payment has settled. An open dispute blocks this eligibility transition. No app action marks a transfer complete.
+When the seller records delivery, the configured issue window starts. The buyer can explicitly confirm receipt (audited) and can raise a dispute during the window. If the buyer is inactive and no dispute is open when the window ends, the order becomes **`settlement_eligible` internally**. That status is only an operational reminder; in internal mode it does not stop Cashfree's normal merchant settlement, trigger a fund transfer, or mean a seller payout has completed. An open dispute blocks this eligibility transition. `settlement_status` cannot become `settled` without a Cashfree settlement ID/UTR or an explicit admin-entered manual payout reference.
 
 Legacy rows previously marked `settled` by the old timer are migrated to internal eligibility and receive a history note. Legacy rows marked `refunded` without a stored provider reference become `refund_pending`/`unverified_legacy` until the seller checks Cashfree history. This avoids claiming that an unverified transfer/refund happened.
 
